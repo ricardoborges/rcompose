@@ -12,8 +12,8 @@ use std::path::PathBuf;
     long_about = "A Docker Compose compatible tool that runs Compose projects on WSL containers (wslc)."
 )]
 pub struct Cli {
-    #[arg(short = 'f', long = "file", global = true, help = "Path to compose file")]
-    pub file: Option<PathBuf>,
+    #[arg(short = 'f', long = "file", global = true, help = "Path to compose file (can be repeated)")]
+    pub files: Vec<PathBuf>,
 
     #[arg(short = 'p', long = "project-name", global = true, help = "Project name override")]
     pub project_name: Option<String>,

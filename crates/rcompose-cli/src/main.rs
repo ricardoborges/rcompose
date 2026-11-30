@@ -10,7 +10,8 @@ use cli::{Cli, Commands};
 use commands::{config, down, exec, lifecycle, logs as logs_cmd, ps, up};
 use rcompose_core::orchestrator::Orchestrator;
 use rcompose_engine::WslcEngine;
-use rcompose_spec::loader::{find_compose_file, load_project, LoadOptions};
+use rcompose_spec::interpolation::load_env_file;
+use rcompose_spec::loader::{load_project_files, resolve_compose_files, LoadOptions};
 use std::env;
 
 #[tokio::main]
@@ -30,16 +31,23 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let current_dir = env::current_dir()?;
-    let compose_path = match args.file {
-        Some(ref p) if !p.is_file() => anyhow::bail!("Compose file not found at: {}", p.display()),
-        Some(ref p) => p.clone(),
-        None => find_compose_file(&current_dir).ok_or_else(|| {
+    let effective_env = {
+        let dotenv = match args.env_file {
+            Some(ref f) => f.clone(),
+            None => current_dir.join(".env"),
+        };
+        let mut e = load_env_file(&dotenv);
+        e.extend(env::vars());
+        e
+    };
+    let compose_paths = resolve_compose_files(&args.files, &current_dir, &effective_env)
+        .map_err(|e| anyhow::anyhow!("failed to resolve compose file: {}", e))?
+        .ok_or_else(|| {
             anyhow::anyhow!(
                 "no compose file found (looked for compose.yaml / compose.yml / docker-compose.yaml / docker-compose.yml in '{}' and parents)",
                 current_dir.display()
             )
-        })?,
-    };
+        })?;
 
     let opts = LoadOptions {
         project_name: args.project_name.clone(),
@@ -47,7 +55,8 @@ async fn run() -> anyhow::Result<()> {
         profiles: args.profiles.clone(),
         ..Default::default()
     };
-    let project = load_project(&compose_path, opts).map_err(|e| anyhow::anyhow!("failed to load project: {}", e))?;
+    let project =
+        load_project_files(&compose_paths, opts).map_err(|e| anyhow::anyhow!("failed to load project: {}", e))?;
     for warning in &project.warnings {
         ui::warn(warning);
     }

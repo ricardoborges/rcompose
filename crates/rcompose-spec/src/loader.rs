@@ -77,19 +77,84 @@ pub fn find_compose_file(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn load_project(compose_path: &Path, mut opts: LoadOptions) -> Result<Project, LoaderError> {
-    if !compose_path.is_file() {
-        return Err(LoaderError::FileNotFound(compose_path.display().to_string()));
+pub fn load_project(compose_path: &Path, opts: LoadOptions) -> Result<Project, LoaderError> {
+    load_project_files(&[compose_path.to_path_buf()], opts)
+}
+
+pub fn load_project_files(compose_paths: &[PathBuf], mut opts: LoadOptions) -> Result<Project, LoaderError> {
+    if compose_paths.is_empty() {
+        return Err(invalid("no compose files specified"));
     }
-    let compose_path = std::path::absolute(compose_path)?;
+
+    let mut abs_paths = Vec::with_capacity(compose_paths.len());
+    for path in compose_paths {
+        if !path.is_file() {
+            return Err(LoaderError::FileNotFound(path.display().to_string()));
+        }
+        abs_paths.push(std::path::absolute(path)?);
+    }
+
     if opts.working_dir.is_none() {
-        opts.working_dir = compose_path.parent().map(Path::to_path_buf);
+        opts.working_dir = abs_paths[0].parent().map(Path::to_path_buf);
     }
-    let content = fs::read_to_string(&compose_path)?;
-    load_project_from_str(&content, opts)
+
+    let mut contents = Vec::with_capacity(abs_paths.len());
+    for path in &abs_paths {
+        contents.push(fs::read_to_string(path)?);
+    }
+    let refs: Vec<&str> = contents.iter().map(String::as_str).collect();
+    load_project_from_strs(&refs, opts)
+}
+
+/// Resolves the list of compose files from `-f` flags, `COMPOSE_FILE` (+ `COMPOSE_PATH_SEPARATOR`),
+/// or auto-discovery via [`find_compose_file`].
+pub fn resolve_compose_files(
+    files: &[PathBuf],
+    working_dir: &Path,
+    env: &HashMap<String, String>,
+) -> Result<Option<Vec<PathBuf>>, LoaderError> {
+    if !files.is_empty() {
+        for p in files {
+            if !p.is_file() {
+                return Err(LoaderError::FileNotFound(p.display().to_string()));
+            }
+        }
+        return Ok(Some(files.to_vec()));
+    }
+
+    if let Some(raw) = env.get("COMPOSE_FILE").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let sep = env
+            .get("COMPOSE_PATH_SEPARATOR")
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or(if cfg!(windows) { ";" } else { ":" });
+
+        let mut resolved = Vec::new();
+        for part in raw.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(part);
+            let candidate = if p.is_absolute() { p } else { working_dir.join(p) };
+            if !candidate.is_file() {
+                return Err(LoaderError::FileNotFound(candidate.display().to_string()));
+            }
+            resolved.push(candidate);
+        }
+        if !resolved.is_empty() {
+            return Ok(Some(resolved));
+        }
+    }
+
+    Ok(find_compose_file(working_dir).map(|p| vec![p]))
 }
 
 pub fn load_project_from_str(content: &str, opts: LoadOptions) -> Result<Project, LoaderError> {
+    load_project_from_strs(&[content], opts)
+}
+
+pub fn load_project_from_strs(contents: &[&str], opts: LoadOptions) -> Result<Project, LoaderError> {
+    if contents.is_empty() {
+        return Err(invalid("no compose files specified"));
+    }
+
     let working_dir = std::path::absolute(match opts.working_dir {
         Some(ref d) => d.clone(),
         None => std::env::current_dir()?,
@@ -111,10 +176,21 @@ pub fn load_project_from_str(content: &str, opts: LoadOptions) -> Result<Project
         }
     };
 
-    let mut root: Value = serde_yaml::from_str(content)?;
-    root.apply_merge()?;
-    interpolate_value(&mut root, &env)?;
-    let top = match root {
+    let mut merged = Value::Mapping(Mapping::new());
+    for content in contents {
+        let mut doc: Value = serde_yaml::from_str(content)?;
+        if doc.is_null() {
+            continue;
+        }
+        doc.apply_merge()?;
+        interpolate_value(&mut doc, &env)?;
+        if !doc.is_mapping() {
+            return Err(invalid("top level must be a mapping"));
+        }
+        merge_yaml_values(&mut merged, doc, &[]);
+    }
+
+    let top = match merged {
         Value::Mapping(m) => m,
         _ => return Err(invalid("top level must be a mapping")),
     };
@@ -737,6 +813,173 @@ fn resource_name(project: &str, key: &str, cfg: Option<&Value>) -> (String, bool
 }
 
 // --- YAML helpers -----------------------------------------------------------
+
+fn merge_yaml_values(base: &mut Value, overlay: Value, path: &[&str]) {
+    if let Value::Tagged(tagged) = overlay {
+        let tag = tagged.tag.to_string();
+        if tag == "!override" {
+            *base = strip_yaml_tags(tagged.value);
+            return;
+        }
+        merge_yaml_values(base, tagged.value, path);
+        return;
+    }
+
+    let mut overlay = overlay;
+    match merge_rule(path) {
+        MergeRule::Replace => {
+            *base = strip_yaml_tags(overlay);
+            return;
+        }
+        MergeRule::KeyValue => {
+            normalize_kv_list(base);
+            normalize_kv_list(&mut overlay);
+        }
+        MergeRule::NameMap => {
+            normalize_name_list(base);
+            normalize_name_list(&mut overlay);
+        }
+        MergeRule::ByTarget => {
+            if let (Value::Sequence(base_seq), Value::Sequence(overlay_seq)) = (&mut *base, &overlay) {
+                for item in overlay_seq.iter().cloned().map(strip_yaml_tags) {
+                    let key = volume_target(&item);
+                    match base_seq.iter().position(|b| key.is_some() && volume_target(b) == key) {
+                        Some(i) => base_seq[i] = item,
+                        None => base_seq.push(item),
+                    }
+                }
+                return;
+            }
+        }
+        MergeRule::Unique => {
+            if let (Value::Sequence(base_seq), Value::Sequence(overlay_seq)) = (&mut *base, &overlay) {
+                for item in overlay_seq.iter().cloned().map(strip_yaml_tags) {
+                    if !base_seq.contains(&item) {
+                        base_seq.push(item);
+                    }
+                }
+                return;
+            }
+        }
+        MergeRule::Default => {}
+    }
+
+    match (base, overlay) {
+        (Value::Mapping(base_map), Value::Mapping(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if let Value::Tagged(ref tagged) = v {
+                    let tag = tagged.tag.to_string();
+                    if tag == "!reset" {
+                        base_map.remove(&k);
+                        continue;
+                    }
+                    if tag == "!override" {
+                        base_map.insert(k, strip_yaml_tags(tagged.value.clone()));
+                        continue;
+                    }
+                }
+                let key_name = k.as_str().unwrap_or_default().to_string();
+                let mut child_path: Vec<&str> = path.to_vec();
+                child_path.push(&key_name);
+                if let Some(existing) = base_map.get_mut(&k) {
+                    merge_yaml_values(existing, v, &child_path);
+                } else {
+                    base_map.insert(k, strip_yaml_tags(v));
+                }
+            }
+        }
+        (Value::Mapping(_), Value::Null) => {
+            // Preserve existing mapping when overlay leaves a key empty (e.g. `networks: { default: }`).
+        }
+        (Value::Sequence(base_seq), Value::Sequence(overlay_seq)) => {
+            base_seq.extend(overlay_seq.into_iter().map(strip_yaml_tags));
+        }
+        (base_slot, other) => {
+            *base_slot = strip_yaml_tags(other);
+        }
+    }
+}
+
+/// How a key is merged when it appears in more than one compose file (Compose spec "merge" rules).
+enum MergeRule {
+    /// Overlay value replaces the base value entirely.
+    Replace,
+    /// List-or-mapping of `KEY=VALUE` pairs; normalized to a mapping and merged by key.
+    KeyValue,
+    /// List-or-mapping of names (`depends_on`, `networks`); normalized to a mapping and merged by name.
+    NameMap,
+    /// Sequence of mounts merged by container target path.
+    ByTarget,
+    /// Sequence appended without duplicates.
+    Unique,
+    Default,
+}
+
+fn merge_rule(path: &[&str]) -> MergeRule {
+    match path {
+        ["services", _, "command" | "entrypoint"] | ["services", _, "healthcheck", "test"] => MergeRule::Replace,
+        ["services", _, "environment" | "labels" | "extra_hosts" | "sysctls"]
+        | ["services", _, "build", "args" | "labels"]
+        | ["services", _, "deploy", "labels"] => MergeRule::KeyValue,
+        ["services", _, "depends_on" | "networks"] => MergeRule::NameMap,
+        ["services", _, "volumes" | "devices"] => MergeRule::ByTarget,
+        ["services", _, "ports" | "expose" | "dns" | "dns_search" | "dns_opt" | "tmpfs" | "profiles" | "env_file"
+            | "cap_add" | "cap_drop" | "security_opt"] => MergeRule::Unique,
+        _ => MergeRule::Default,
+    }
+}
+
+/// `["A=1", "B"]` -> `{A: "1", B: null}`. Mappings are left as is.
+fn normalize_kv_list(value: &mut Value) {
+    if let Value::Sequence(seq) = value {
+        let mut map = Mapping::new();
+        for item in seq.drain(..) {
+            match scalar(&item) {
+                Some(s) => match s.split_once('=') {
+                    Some((k, v)) => map.insert(Value::String(k.to_string()), Value::String(v.to_string())),
+                    None => map.insert(Value::String(s), Value::Null),
+                },
+                None => continue,
+            };
+        }
+        *value = Value::Mapping(map);
+    }
+}
+
+/// `["a", "b"]` -> `{a: null, b: null}`. Mappings are left as is.
+fn normalize_name_list(value: &mut Value) {
+    if let Value::Sequence(seq) = value {
+        let map = seq
+            .drain(..)
+            .filter_map(|item| scalar(&item).map(|s| (Value::String(s), Value::Null)))
+            .collect();
+        *value = Value::Mapping(map);
+    }
+}
+
+/// Container-side target of a volume/device entry, used as its merge key.
+fn volume_target(item: &Value) -> Option<String> {
+    match item {
+        Value::Mapping(m) => get(m, "target").and_then(scalar),
+        other => {
+            let s = scalar(other)?;
+            Some(VolumeMount::parse(&s).map(|v| v.target).unwrap_or(s))
+        }
+    }
+}
+
+fn strip_yaml_tags(value: Value) -> Value {
+    match value {
+        Value::Tagged(tagged) => strip_yaml_tags(tagged.value),
+        Value::Sequence(seq) => Value::Sequence(seq.into_iter().map(strip_yaml_tags).collect()),
+        Value::Mapping(map) => Value::Mapping(
+            map.into_iter()
+                .map(|(k, v)| (k, strip_yaml_tags(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
 
 fn invalid(msg: impl Into<String>) -> LoaderError {
     LoaderError::InvalidStructure(msg.into())
