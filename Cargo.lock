@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "rcompose-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "rcompose-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "petgraph",
  "rcompose-engine",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "rcompose-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "rcompose-spec",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "rcompose-spec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
